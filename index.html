@@ -185,6 +185,14 @@ select.form-input{appearance:none;-webkit-appearance:none;cursor:pointer;}
           <div class="card-label">📝 前回の気づき（この種目）</div>
           <div id="past-list" style="font-size:13px;line-height:1.5;"></div>
         </div>
+        <div class="card" id="digest-card" style="display:none;border-left-color:var(--accent3);">
+          <div class="section-row">
+            <span class="card-label" style="margin-bottom:0;">🧠 直近90日の傾向</span>
+            <span class="badge" id="digest-badge"></span>
+          </div>
+          <div id="digest-body" style="display:none;font-size:13px;line-height:1.6;margin-bottom:10px;"></div>
+          <button class="add-btn" id="digest-btn" onclick="runDigest()" style="padding:11px;font-size:14px;">🧠 直近90日を要約</button>
+        </div>
         <div class="card" id="timer-card">
           <div class="card-label">⏱ タイマー計測</div>
           <div id="timer-display" style="font-size:38px;font-family:'DM Mono',monospace;font-weight:700;text-align:center;letter-spacing:1px;margin:4px 0 12px;">00:00</div>
@@ -540,7 +548,7 @@ function showScreen(s){
   document.querySelectorAll(".nav-btn").forEach(e=>e.classList.remove("active"));
   $("screen-"+s).classList.add("active");
   $("nav-"+s).classList.add("active");
-  if(s==="history"){renderCalendar();if($("hist-ins").style.display==="block")renderInsights();}
+  if(s==="history"){renderCalendar();if($("hist-ins").style.display==="block")renderInsights();if($("hist-prog").style.display==="block")renderProgress();}
   if(s==="manage"){renderManage();}
   $("content").scrollTop=0;
 }
@@ -565,7 +573,6 @@ async function loadAll(){
     await db.from(TABLE).update({data:{cat:i.cat,name:i.name,tip}}).eq("id",i.id);
   }
   renderCatTabs();renderMinChips();renderTodaySummary();renderRoutinePicker();renderTasks();
-  restoreTimer();
   renderSessionBar();
 }
 
@@ -849,6 +856,7 @@ function restoreTimer(){
   if(it.tip){$("tip-text").textContent=it.tip;$("tip-card").style.display="block";}
   renderPastMemos(it.name);updateScoreRow();
   setTimerUI(true);tickTimer();
+  if(timerInterval)clearInterval(timerInterval); // 既存を止めずに上書きするとリークする
   timerInterval=setInterval(tickTimer,1000);
 }
 
@@ -1134,12 +1142,162 @@ function renderTasks(){
 
 // ---------- 前回の気づき ----------
 function renderPastMemos(itemName){
+  renderDigestCard(itemName); // 種目を選ぶたびに要約カードも更新（前回の気づきが0件でも走らせる）
   const card=$("past-card"),list=$("past-list");
   const past=logs.filter(l=>l.item===itemName&&l.memo).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id).slice(0,3);
   if(!past.length){card.style.display="none";return;}
   list.innerHTML=past.map(l=>`<div style="padding:8px 0;border-bottom:1px solid var(--border);"><div style="font-size:11px;color:var(--text3);font-family:'DM Mono',monospace;">${esc(l.date)} ・ ${l.minutes}分</div><div style="margin-top:2px;color:var(--text);">${esc(l.memo)}</div></div>`).join("");
   list.lastElementChild&&(list.lastElementChild.style.borderBottom="none");
   card.style.display="block";
+}
+
+// ---------- 直近90日の要約（AI＋端末内集計フォールバック） ----------
+// 種目を選ぶと要約カードが出る。ボタン1タップで /api/summarize（Claude）に問い合わせ、
+// 圏外・遅延・未設定のときは端末内の集計に自動で切り替える。
+const DIGEST_DAYS=90,DIGEST_MIN_MEMOS=2,DIGEST_TIMEOUT_MS=8000,DIGEST_KEY="cuenote_digest_v1";
+let digestReq=0; // 種目切替・再要約で増やし、古い非同期結果を捨てるための通し番号
+const DIGEST_STOP=new Set(["こと","もの","ため","よう","それ","これ","あれ","ところ","とき","感じ","自分","今日","前回","する","した","して","しない","ない","ある","いる","なる","なった","できた","できる","できない","思う","思った"]);
+function daysAgoStr(n){const d=new Date();d.setDate(d.getDate()-n);const o=d.getTimezoneOffset();return new Date(d.getTime()-o*60000).toISOString().slice(0,10);}
+function digestLogs(name){
+  const since=daysAgoStr(DIGEST_DAYS);
+  return logs.filter(l=>l.item===name&&l.date>=since).sort((a,b)=>a.date.localeCompare(b.date)||a.id-b.id);
+}
+function splitCond(memo){
+  const m=(memo||"").match(/^【([^】]+)】\s*/);
+  return m?{cond:m[1],text:memo.slice(m[0].length)}:{cond:"",text:memo||""};
+}
+function digestSig(list){return list.length+":"+(list.length?list[list.length-1].id:0);}
+function digestCacheGet(name){
+  try{const c=JSON.parse(localStorage.getItem(DIGEST_KEY)||"{}")[name];if(c&&c.day===todayStr())return c;}catch(e){}
+  return null;
+}
+function digestCacheSet(name,val){
+  try{
+    const all=JSON.parse(localStorage.getItem(DIGEST_KEY)||"{}");
+    Object.keys(all).forEach(k=>{if(all[k].day!==todayStr())delete all[k];}); // 前日以前は捨てる
+    all[name]=val;
+    localStorage.setItem(DIGEST_KEY,JSON.stringify(all));
+  }catch(e){}
+}
+function setDigestBody(html,badge,note){
+  const b=$("digest-body");
+  b.innerHTML=html+(note?`<div style="font-size:11px;color:var(--text3);margin-top:8px;">${esc(note)}</div>`:"");
+  b.style.display="block";
+  $("digest-badge").textContent=badge;
+}
+// AIの出力は必ずエスケープしてから改行だけ<br>にする（AI出力をそのままHTMLに入れない）
+function aiTextToHtml(t){return esc(t).replace(/\n/g,"<br>");}
+function renderDigestCard(name){
+  const card=$("digest-card");if(!card)return;
+  digestReq++;
+  const list=digestLogs(name);
+  const memoCount=list.filter(l=>l.memo).length;
+  if(memoCount<DIGEST_MIN_MEMOS){card.style.display="none";return;} // 1件以下なら「前回の気づき」で足りる
+  card.style.display="block";
+  const btn=$("digest-btn");btn.disabled=false;
+  const c=digestCacheGet(name);
+  if(c&&c.sig===digestSig(list)){ // 今日すでに要約済みで、その後の記録も増えていない → 即表示
+    setDigestBody(aiTextToHtml(c.text),"AI・保存済み");
+    btn.textContent="↻ 再要約";
+  }else{
+    $("digest-body").style.display="none";
+    $("digest-badge").textContent=`メモ${memoCount}件`;
+    btn.textContent="🧠 直近90日を要約";
+  }
+}
+async function runDigest(){
+  const it=items.find(i=>i.id===selItem);if(!it)return;
+  const name=it.name;
+  const token=++digestReq;
+  const list=digestLogs(name);
+  const btn=$("digest-btn");
+  btn.disabled=true;btn.innerHTML='<span class="spin"></span>';
+  try{
+    if(navigator.onLine===false)throw new Error("offline");
+    const entries=list.filter(l=>l.memo||l.att!=null||l.score!=null).slice(-40).map(l=>{
+      const s=splitCond(l.memo);
+      const e={d:l.date,c:s.cond,m:s.text.slice(0,300)};
+      if(l.att!=null){e.ok=l.ok;e.att=l.att;}
+      if(l.score!=null)e.score=l.score;
+      return e;
+    });
+    const ctrl=new AbortController();
+    const to=setTimeout(()=>ctrl.abort(),DIGEST_TIMEOUT_MS); // 弱電波でも固まらない
+    let res;
+    try{
+      res=await fetch("/api/summarize",{method:"POST",headers:{"content-type":"application/json","x-cue-note":"1"},body:JSON.stringify({item:name,entries}),signal:ctrl.signal});
+    }finally{clearTimeout(to);}
+    if(!res.ok)throw new Error(res.status===501?"not_configured":"http_"+res.status);
+    const data=await res.json();
+    const text=(data&&typeof data.text==="string")?data.text.trim():"";
+    if(!text)throw new Error("empty");
+    digestCacheSet(name,{day:todayStr(),sig:digestSig(list),text});
+    if(token!==digestReq)return; // 待っている間に種目を切り替えた → 結果は捨てる
+    setDigestBody(aiTextToHtml(text),"AI");
+    btn.textContent="↻ 再要約";
+  }catch(err){
+    if(token!==digestReq)return;
+    const why=err.message==="not_configured"?"AI未設定のため":err.name==="AbortError"?"応答が遅かったため":(navigator.onLine===false?"オフラインのため":"AIに接続できなかったため");
+    setDigestBody(localDigestHtml(name,list),"端末内集計",`${why}、端末内の集計を表示しています`);
+    btn.textContent="🧠 もう一度AIで要約";
+  }
+  btn.disabled=false;
+}
+// 端末内集計（AIなし・通信なし）。件数/コンディション/頻出語/成功率/スコア/直近メモ/未消化課題
+// 単語に分けてカタカナの連続は1語に戻す（内蔵の日本語分割は「テイクバック」を「テイ」「バック」に割るため）
+function digestTokens(text){
+  const out=[];let kata="";
+  const flush=()=>{if(kata){out.push(kata);kata="";}};
+  for(const s of new Intl.Segmenter("ja",{granularity:"word"}).segment(text)){
+    const w=s.segment;
+    if(/^[ァ-ヶー]+$/.test(w)){kata+=w;continue;}
+    flush();
+    if(s.isWordLike)out.push(w);
+  }
+  flush();
+  return out;
+}
+function localDigestHtml(name,list){
+  const memos=list.filter(l=>l.memo);
+  const rows=[];
+  const totalMin=list.reduce((s,l)=>s+(l.minutes||0),0);
+  rows.push(`📊 ${list.length}回 / 合計${totalMin}分（メモ${memos.length}件）`);
+  const cond={};
+  memos.forEach(l=>{const c=splitCond(l.memo).cond;if(c)cond[c]=(cond[c]||0)+1;});
+  const cs=["絶好調","好調","普通","不調"].filter(k=>cond[k]).map(k=>`${k}${cond[k]}`);
+  if(cs.length)rows.push(`🙂 コンディション申告：${cs.join("・")}`);
+  if(typeof Intl!=="undefined"&&Intl.Segmenter){
+    const cnt={};
+    memos.forEach(l=>{
+      const seen=new Set(); // 1件のメモ内の重複は1回と数える
+      for(const w of digestTokens(splitCond(l.memo).text)){
+        if(w.length<2||DIGEST_STOP.has(w)||/^[ぁ-ん]{1,2}$/.test(w)||/^\d+$/.test(w))continue;
+        seen.add(w);
+      }
+      seen.forEach(w=>{cnt[w]=(cnt[w]||0)+1;});
+    });
+    const top=Object.entries(cnt).filter(([,n])=>n>=2).sort((a,b)=>b[1]-a[1]).slice(0,5);
+    if(top.length)rows.push(`🔁 よく出る言葉：${top.map(([w,n])=>`${w}(${n})`).join(" ・ ")}`);
+  }
+  const wa=list.filter(l=>l.att!=null&&l.att>0);
+  if(wa.length){
+    const sum=(a,k)=>a.reduce((s,l)=>s+(l[k]||0),0);
+    let r=`🎯 成功率 ${Math.round(sum(wa,"ok")/sum(wa,"att")*100)}%（${sum(wa,"ok")}/${sum(wa,"att")}球・${wa.length}回）`;
+    if(wa.length>=4){
+      const h=Math.floor(wa.length/2),rate=a=>Math.round(sum(a,"ok")/sum(a,"att")*100);
+      r+=` 前半${rate(wa.slice(0,h))}%→後半${rate(wa.slice(h))}%`;
+    }
+    rows.push(r);
+  }
+  const sc=list.filter(l=>l.score!=null);
+  if(sc.length){
+    const rec=sc.slice(-5);
+    rows.push(`🎳 スコア ベスト${Math.max(...sc.map(l=>l.score))}・直近平均${Math.round(rec.reduce((s,l)=>s+l.score,0)/rec.length)}`);
+  }
+  const last=memos[memos.length-1];
+  if(last)rows.push(`📝 直近（${last.date.slice(5).replace("-","/")}）：${splitCond(last.memo).text||last.memo}`);
+  tasks.filter(t=>!t.done&&t.item===name).slice(0,3).forEach(t=>rows.push(`🎯 課題：${t.text}`));
+  return rows.map(r=>`<div style="padding:3px 0;">${esc(r)}</div>`).join("");
 }
 
 // ---------- 履歴: タブ切替 ----------
@@ -1635,7 +1793,7 @@ async function editTip(id){
 
 // ---------- 起動 ----------
 setHeaderDate();
-loadAll();
+loadAll().then(()=>{if(cats.length)restoreTimer();}); // 読込失敗(cats空)のときは復元しない＝稼働中タイマーのキーを消さない
 
 // PWA: Service Worker登録
 if("serviceWorker" in navigator){

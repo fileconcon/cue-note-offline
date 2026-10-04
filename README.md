@@ -29,3 +29,17 @@ Cloudflare Pages にGitHubリポジトリを連携。ビルドコマンド不要
 
 ## ベース
 [fileconcon/practice-log](https://github.com/fileconcon/practice-log) のSupabase接続をlocalStorage版に置き換えたフォーク。
+
+## AI要約（直近90日）の設定
+
+記録画面で種目を選ぶと出る「🧠 直近90日を要約」ボタンは、`functions/api/summarize.js`（Cloudflare Pages Function）経由でClaude APIを呼ぶ。
+キーを設定するまでは自動で「端末内集計」に切り替わるので、設定しなくてもアプリは動く。
+
+1. [console.anthropic.com](https://console.anthropic.com/) でAPIキーを発行し、**月額の利用上限（Spend limit）を先に設定**する（例: 5ドル）
+2. Cloudflare Pages → このプロジェクト → Settings → Variables and Secrets → `ANTHROPIC_API_KEY` を **Secret** で追加（Production）
+3. Deployments から再デプロイ（変数の追加・変更は再デプロイで反映）
+4. 任意: `ANTHROPIC_MODEL` でモデルを変更（既定は `claude-haiku-4-5-20251001`）
+
+送信されるのは選んだ種目の直近90日分のメモ（最大40件・1件300字まで）だけ。通信できない・8秒以内に返らない場合は端末内集計を表示する。
+濫用対策の足切り（同一サイト以外のOrigin拒否・専用ヘッダ必須・入力サイズ上限）は入れているが、
+URLを知っていれば直接叩けるので、**Anthropic側の利用上限が実質の安全装置**。気になる場合はCloudflareのRate limitingルールを `/api/summarize` に追加する。
